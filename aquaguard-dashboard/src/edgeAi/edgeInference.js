@@ -7,7 +7,7 @@ export const EDGE_CLASS_META = [
     shortLabel: 'POTABLE',
     badgeClass: 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30',
     barColor: '#10b981',
-    recommendation: 'Water quality meets potable standards. Solenoid valve remains open.'
+    recommendation: 'Water quality meets potable standards. Green LED ON, LCD displays SAFE.'
   },
   {
     id: 1,
@@ -15,7 +15,7 @@ export const EDGE_CLASS_META = [
     shortLabel: 'MARGINAL',
     badgeClass: 'bg-amber-500/15 text-amber-400 border-amber-500/30',
     barColor: '#f59e0b',
-    recommendation: 'Borderline chemistry or drift detected. Inspect RO/carbon filter stage.'
+    recommendation: 'Borderline chemistry or drift detected. Green + Red LEDs ON; inspect filter stage.'
   },
   {
     id: 2,
@@ -23,7 +23,7 @@ export const EDGE_CLASS_META = [
     shortLabel: 'CONTAMINATED',
     badgeClass: 'bg-red-500/15 text-red-400 border-red-500/30',
     barColor: '#ef4444',
-    recommendation: 'Unsafe water detected. Autonomous ESP32 shutoff relay & alarm triggered.'
+    recommendation: 'Unsafe water detected. Red LED ON & LCD shows CONTAM — unplug/switch off pump.'
   },
   {
     id: 3,
@@ -31,7 +31,7 @@ export const EDGE_CLASS_META = [
     shortLabel: 'SENSOR FAULT',
     badgeClass: 'bg-fuchsia-500/15 text-fuchsia-400 border-fuchsia-500/30',
     barColor: '#d946ef',
-    recommendation: 'ADC voltage/reading mismatch or open probe. Check GPIO 34/35 wiring & calibration.'
+    recommendation: 'ADC voltage/reading mismatch or open probe. Red LED ON; check GPIO 34/35 wiring.'
   }
 ];
 
@@ -84,6 +84,16 @@ function softmax(logits) {
   return exps.map((e) => e / sum);
 }
 
+function formatLcdLines(ph, tds, flowRate, predictedClass, confidence) {
+  const line1 = `pH:${Number(ph).toFixed(2).padStart(4, ' ')} TDS:${Math.round(tds).toString().padStart(4, ' ')}`.slice(0, 16);
+  const tagMap = ['SAFE  ', 'MARG  ', 'CONTAM', 'FAULT '];
+  const tag = tagMap[predictedClass] || 'SAFE  ';
+  const confPct = Math.round((Number(confidence) || 0) * 100).toString().padStart(3, ' ');
+  const suffix = predictedClass === 3 ? 'CHK' : `${Number(flowRate).toFixed(1)}L`;
+  const line2 = `${tag}${confPct}% ${suffix}`.slice(0, 16);
+  return { lcdLine1: line1, lcdLine2: line2 };
+}
+
 /**
  * Runs exact MLP forward pass matching esp32_firmware/aquaguard_edge_model.h.
  */
@@ -130,6 +140,7 @@ export function runBrowserEdgeInference(input) {
   );
   const elapsedMs = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0;
   const meta = EDGE_CLASS_META[predictedClass] || EDGE_CLASS_META[0];
+  const { lcdLine1, lcdLine2 } = formatLcdLines(raw[0], raw[2], raw[4], predictedClass, confidence);
 
   return {
     predictedClass,
@@ -139,7 +150,10 @@ export function runBrowserEdgeInference(input) {
     probabilities: activations.map((p) => Number(p.toFixed(4))),
     inferenceUs: Math.max(25, Math.round(elapsedMs * 1000)),
     offlineAutonomous: false,
-    valveShutoff: predictedClass === 2,
+    greenLed: predictedClass === 0 || predictedClass === 1,
+    redLed: predictedClass >= 1,
+    lcdLine1,
+    lcdLine2,
     modelVersion: modelWeights.modelVersion,
     source: 'browser-edge',
     recommendation: meta.recommendation,
@@ -169,16 +183,21 @@ export function resolveEdgeInference(rtdbEdgeAi, telemetry, prevTelemetry) {
     const probs = Array.isArray(rtdbEdgeAi.probabilities) && rtdbEdgeAi.probabilities.length === 4
       ? rtdbEdgeAi.probabilities.map((p) => Number(p) || 0)
       : [0, 0, 0, 0];
+    const confidence = Number(rtdbEdgeAi.confidence) || 0;
+    const { lcdLine1, lcdLine2 } = formatLcdLines(telemetry.ph, telemetry.tds, telemetry.flowRate, cls, confidence);
 
     return {
       predictedClass: cls,
       label: rtdbEdgeAi.label || meta.label,
-      confidence: Number(rtdbEdgeAi.confidence) || 0,
+      confidence,
       riskScore: Number(rtdbEdgeAi.riskScore) || 0,
       probabilities: probs,
       inferenceUs: Number(rtdbEdgeAi.inferenceUs) || 120,
       offlineAutonomous: Boolean(rtdbEdgeAi.offlineAutonomous),
-      valveShutoff: Boolean(rtdbEdgeAi.valveShutoff ?? (cls === 2)),
+      greenLed: Boolean(rtdbEdgeAi.greenLed ?? (cls === 0 || cls === 1)),
+      redLed: Boolean(rtdbEdgeAi.redLed ?? (cls >= 1)),
+      lcdLine1,
+      lcdLine2,
       modelVersion: rtdbEdgeAi.modelVersion || modelWeights.modelVersion,
       source: 'esp32-on-device',
       recommendation: meta.recommendation,

@@ -866,18 +866,26 @@ export default function App() {
                 <p className="text-blue-400 text-lg font-bold mt-1">GPIO 27 ({telemetry.flowRate} L/min)</p>
               </div>
               <div className="p-4 bg-slate-900 border border-slate-800 rounded-xl">
-                <span className="text-slate-400">Solenoid Shutoff Relay</span>
-                <p className={`text-lg font-bold mt-1 ${edgeAi.valveShutoff ? 'text-red-400' : 'text-emerald-400'}`}>
-                  GPIO 26 ({edgeAi.valveShutoff ? 'SHUTOFF HIGH' : 'OPEN LOW'})
+                <span className="text-slate-400">Indicator LEDs (GPIO 26 / 33)</span>
+                <p className="text-sm font-bold mt-1.5 flex items-center gap-3">
+                  <span className={edgeAi.greenLed ? 'text-emerald-400' : 'text-slate-600'}>
+                    ● GREEN {edgeAi.greenLed ? 'ON' : 'OFF'}
+                  </span>
+                  <span className={edgeAi.redLed ? 'text-red-400' : 'text-slate-600'}>
+                    ● RED {edgeAi.redLed ? 'ON' : 'OFF'}
+                  </span>
                 </p>
+              </div>
+              <div className="p-4 bg-slate-900 border border-slate-800 rounded-xl">
+                <span className="text-slate-400">16x2 I2C LCD (GPIO 21 / 22)</span>
+                <div className="mt-1.5 bg-emerald-950/70 border border-emerald-500/30 rounded-lg px-2.5 py-1 text-emerald-300 text-xs leading-tight">
+                  <div>{edgeAi.lcdLine1}</div>
+                  <div>{edgeAi.lcdLine2}</div>
+                </div>
               </div>
               <div className="p-4 bg-slate-900 border border-slate-800 rounded-xl">
                 <span className="text-slate-400">Edge AI Runtime</span>
                 <p className="text-amber-400 text-lg font-bold mt-1">{edgeAi.inferenceUs} µs ({edgeAi.modelVersion})</p>
-              </div>
-              <div className="p-4 bg-slate-900 border border-slate-800 rounded-xl">
-                <span className="text-slate-400">Firmware Build</span>
-                <p className="text-slate-200 text-lg font-bold mt-1">{telemetry.firmwareVersion}</p>
               </div>
             </div>
           </div>
@@ -919,7 +927,7 @@ export default function App() {
               <h4 className="font-bold text-purple-400 text-sm pt-2">ESP32 On-Device Edge AI Firmware</h4>
               <p className="text-slate-300">
                 Flash <code className="text-cyan-300">esp32_firmware/aquaguard_edge_ai.ino</code> along with the generated TinyML header{' '}
-                <code className="text-cyan-300">esp32_firmware/aquaguard_edge_model.h</code>. The ESP32 classifies water potability locally in &lt;200 µs, triggers autonomous solenoid shutoff on <code className="text-cyan-300">GPIO 26</code> if contaminated, and publishes <code className="text-cyan-300">devices/aquaguard/edgeAi</code> to Firebase RTDB.
+                <code className="text-cyan-300">esp32_firmware/aquaguard_edge_model.h</code>. The ESP32 classifies water potability locally in &lt;200 µs, updates the 16x2 I2C LCD (<code className="text-cyan-300">GPIO 21/22</code>) and Green/Red LEDs (<code className="text-cyan-300">GPIO 26/33</code>), and publishes <code className="text-cyan-300">devices/aquaguard/edgeAi</code> to Firebase RTDB (pump runs directly from the wall plug).
               </p>
               <h4 className="font-bold text-emerald-400 text-sm pt-2">Retraining &amp; Syncing Weights</h4>
               <p className="text-slate-300 font-mono bg-slate-900 p-3 rounded-xl border border-slate-800">

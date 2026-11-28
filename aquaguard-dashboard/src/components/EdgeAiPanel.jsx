@@ -87,13 +87,12 @@ export default function EdgeAiPanel({ edgeResult, history, onInjectScenario }) {
             </div>
             <div className="bg-slate-950/60 border border-slate-800 rounded-xl p-3.5 text-center">
               <p className="text-[10px] uppercase tracking-wider text-slate-400">Risk Score</p>
-              <p className={`text-xl font-black font-mono mt-1 ${
-                edgeResult.riskScore >= 65
-                  ? 'text-red-400'
-                  : edgeResult.riskScore >= 25
-                    ? 'text-amber-400'
-                    : 'text-emerald-400'
-              }`}>
+              <p className={`text-xl font-black font-mono mt-1 ${edgeResult.riskScore >= 65
+                ? 'text-red-400'
+                : edgeResult.riskScore >= 25
+                  ? 'text-amber-400'
+                  : 'text-emerald-400'
+                }`}>
                 {edgeResult.riskScore.toFixed(0)}<span className="text-xs text-slate-500">/100</span>
               </p>
             </div>
@@ -119,13 +118,22 @@ export default function EdgeAiPanel({ edgeResult, history, onInjectScenario }) {
               </h4>
               <p className="text-xs text-slate-400">Multi-class potability & probe fault confidence</p>
             </div>
-            <span className={`text-[11px] font-mono px-2.5 py-1 rounded-lg border ${
-              edgeResult.valveShutoff
-                ? 'bg-red-500/15 text-red-400 border-red-500/30'
-                : 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20'
-            }`}>
-              Valve Relay: {edgeResult.valveShutoff ? 'SHUTOFF (HIGH)' : 'OPEN (LOW)'}
-            </span>
+            <div className="flex items-center gap-2">
+              <span className={`text-[11px] font-mono px-2.5 py-1 rounded-lg border flex items-center gap-1.5 ${edgeResult.greenLed
+                  ? 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30'
+                  : 'bg-slate-900 text-slate-500 border-slate-800'
+                }`}>
+                <span className={`w-2 h-2 rounded-full ${edgeResult.greenLed ? 'bg-emerald-400' : 'bg-slate-600'}`} />
+                GREEN LED
+              </span>
+              <span className={`text-[11px] font-mono px-2.5 py-1 rounded-lg border flex items-center gap-1.5 ${edgeResult.redLed
+                  ? 'bg-red-500/15 text-red-400 border-red-500/30'
+                  : 'bg-slate-900 text-slate-500 border-slate-800'
+                }`}>
+                <span className={`w-2 h-2 rounded-full ${edgeResult.redLed ? 'bg-red-400' : 'bg-slate-600'}`} />
+                RED LED
+              </span>
+            </div>
           </div>
 
           <div className="space-y-3 pt-1">
@@ -152,6 +160,15 @@ export default function EdgeAiPanel({ edgeResult, history, onInjectScenario }) {
                 </div>
               );
             })}
+          </div>
+
+          {/* 16x2 I2C LCD Preview */}
+          <div className="pt-2 border-t border-slate-800/80 flex items-center justify-between gap-4">
+            <span className="text-[11px] text-slate-400 font-mono">16x2 I2C LCD (0x27)</span>
+            <div className="bg-emerald-950/70 border border-emerald-500/40 rounded-lg px-3 py-1.5 font-mono text-[11px] leading-tight text-emerald-300 tracking-wider">
+              <div>{edgeResult.lcdLine1}</div>
+              <div>{edgeResult.lcdLine2}</div>
+            </div>
           </div>
         </div>
 
@@ -235,11 +252,10 @@ export default function EdgeAiPanel({ edgeResult, history, onInjectScenario }) {
               <button
                 key={sc.id}
                 onClick={() => handleSelectScenario(sc)}
-                className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-all ${
-                  selectedScenarioId === sc.id
-                    ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/40'
-                    : 'bg-slate-900 text-slate-400 border-slate-800 hover:text-slate-200'
-                }`}
+                className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-all ${selectedScenarioId === sc.id
+                  ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/40'
+                  : 'bg-slate-900 text-slate-400 border-slate-800 hover:text-slate-200'
+                  }`}
               >
                 {sc.name}
               </button>
