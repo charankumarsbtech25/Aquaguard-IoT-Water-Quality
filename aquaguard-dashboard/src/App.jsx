@@ -1,9 +1,9 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { 
   Activity, Droplets, Gauge, AlertTriangle, ShieldCheck, Wifi, 
   Settings, LineChart, FileText, Cpu, Download, Zap, 
   Volume2, VolumeX, Database, Key, HelpCircle, Sliders, CheckCircle2,
-  XCircle, Filter, Search, ChevronRight, Moon, Sun, Play, Pause, Radio, RefreshCw
+  XCircle, Filter, Search, ChevronRight, Moon, Sun, Play, Pause, Radio, RefreshCw, Brain
 } from 'lucide-react';
 import { 
   ResponsiveContainer, LineChart as ReLineChart, Line, XAxis, YAxis, 
@@ -12,6 +12,14 @@ import {
 
 import { ref, onValue } from 'firebase/database';
 import { db } from './firebase';
+import EdgeAiPanel from './components/EdgeAiPanel';
+import {
+  EDGE_CLASS_META,
+  estimatePhVoltage,
+  estimateTdsVoltage,
+  resolveEdgeInference,
+  runBrowserEdgeInference
+} from './edgeAi/edgeInference';
 
 const DEFAULT_THRESHOLDS = {
   phMin: 6.5,
@@ -31,26 +39,105 @@ export default function App() {
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
 
   const [telemetry, setTelemetry] = useState({
-    ph: 7.0,
-    phVoltage: 0.0,
-    tds: 0,
-    tdsVoltage: 0.0,
+    ph: 7.2,
+    phVoltage: 1.62,
+    tds: 112,
+    tdsVoltage: 0.28,
     flowRate: 0.0,
     totalLiters: 0.0,
     alert: false,
     wifiRssi: -60,
-    firmwareVersion: "v1.4.2-ESP32",
+    firmwareVersion: "v2.0.0-EdgeAI-ESP32",
     updatedAt: Date.now()
   });
+
+  const prevTelemetryRef = useRef(null);
+  const [edgeAi, setEdgeAi] = useState(() =>
+    runBrowserEdgeInference({
+      ph: 7.2,
+      phVoltage: 1.62,
+      tds: 112,
+      tdsVoltage: 0.28,
+      flowRate: 0.0,
+      dPh: 0,
+      dTds: 0
+    })
+  );
 
   const [thresholds, setThresholds] = useState(DEFAULT_THRESHOLDS);
   const [audioAlerts, setAudioAlerts] = useState(false);
   const [history, setHistory] = useState([]);
   const [alerts, setAlerts] = useState([
-    { id: 1, type: 'info', title: 'System Bootstrapped', message: 'ESP32 Device aquaguard initialized on path /devices/aquaguard.', time: 'Just now', status: 'acknowledged', code: 'SYS_INIT' }
+    { id: 1, type: 'info', title: 'System Bootstrapped', message: 'ESP32 Device aquaguard initialized with Edge AI classifier (aquaguard-mlp-v1.0).', time: 'Just now', status: 'acknowledged', code: 'SYS_INIT' }
   ]);
 
   const [isSimulating, setIsSimulating] = useState(false);
+
+  const triggerAlert = useCallback((type, title, message, code) => {
+    setAlerts(prev => {
+      if (prev.some(a => a.code === code && a.status === 'active')) return prev;
+      return [{ id: Date.now(), type, title, message, time: 'Just now', status: 'active', code }, ...prev];
+    });
+  }, []);
+
+  const processTelemetrySample = useCallback((liveData, rtdbEdgeAi = null) => {
+    const now = new Date();
+    const edgeResult = resolveEdgeInference(rtdbEdgeAi, liveData, prevTelemetryRef.current);
+    prevTelemetryRef.current = liveData;
+
+    const enrichedData = {
+      ...liveData,
+      alert: Boolean(liveData.alert || edgeResult.predictedClass >= 2)
+    };
+
+    setTelemetry(enrichedData);
+    setEdgeAi(edgeResult);
+    setIsConnected(true);
+
+    const timeStr = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    const dateStr = now.toLocaleDateString();
+
+    setHistory((prevHistory) => [
+      ...prevHistory.slice(-199),
+      {
+        timestamp: now.getTime(),
+        timeStr,
+        dateStr,
+        ph: enrichedData.ph,
+        phVoltage: enrichedData.phVoltage,
+        tds: enrichedData.tds,
+        tdsVoltage: enrichedData.tdsVoltage,
+        flowRate: enrichedData.flowRate,
+        totalLiters: enrichedData.totalLiters,
+        wifiRssi: enrichedData.wifiRssi,
+        edgeClass: edgeResult.label,
+        edgeConfidence: Number((edgeResult.confidence * 100).toFixed(1)),
+        edgeRisk: edgeResult.riskScore
+      }
+    ]);
+
+    if (enrichedData.tds > thresholds.tdsMax) {
+      triggerAlert('critical', 'High TDS Level Detected', `TDS level (${enrichedData.tds} ppm) exceeded threshold of ${thresholds.tdsMax} ppm.`, 'TDS_HIGH');
+    }
+    if (enrichedData.ph < thresholds.phMin || enrichedData.ph > thresholds.phMax) {
+      triggerAlert('warning', 'pH Out of Optimal Range', `pH level recorded at ${enrichedData.ph} (Optimal: ${thresholds.phMin} - ${thresholds.phMax}).`, 'PH_OUT');
+    }
+    if (edgeResult.predictedClass === 2) {
+      triggerAlert(
+        'critical',
+        'Edge AI: Contaminated Water Detected',
+        `On-edge classifier flagged Non-Potable water (${(edgeResult.confidence * 100).toFixed(1)}% confidence, Risk ${edgeResult.riskScore}/100).`,
+        'EDGE_CONTAMINATED'
+      );
+    } else if (edgeResult.predictedClass === 3) {
+      triggerAlert(
+        'warning',
+        'Edge AI: Sensor / Probe Fault',
+        `ADC voltage mismatch detected on GPIO 34/35 (${(edgeResult.confidence * 100).toFixed(1)}% confidence).`,
+        'EDGE_SENSOR_FAULT'
+      );
+    }
+  }, [thresholds, triggerAlert]);
 
   // Live Firebase Realtime Database Listener
   useEffect(() => {
@@ -63,8 +150,6 @@ export default function App() {
       (snapshot) => {
         if (snapshot.exists()) {
           const val = snapshot.val();
-          const now = new Date();
-
           const liveData = {
             ph: Number(val.ph) || 0,
             phVoltage: Number(val.phVoltage) || 0,
@@ -74,38 +159,10 @@ export default function App() {
             totalLiters: Number(val.totalLiters ?? val.totalLitres ?? 0),
             alert: Boolean(val.alert),
             wifiRssi: val.wifiRssi || -62,
-            firmwareVersion: "v1.4.2-ESP32",
+            firmwareVersion: val.firmwareVersion || "v2.0.0-EdgeAI-ESP32",
             updatedAt: Date.now()
           };
-
-          setTelemetry(liveData);
-          setIsConnected(true);
-
-          const timeStr = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-          const dateStr = now.toLocaleDateString();
-
-          setHistory((prevHistory) => [
-            ...prevHistory.slice(-199),
-            {
-              timestamp: now.getTime(),
-              timeStr,
-              dateStr,
-              ph: liveData.ph,
-              phVoltage: liveData.phVoltage,
-              tds: liveData.tds,
-              tdsVoltage: liveData.tdsVoltage,
-              flowRate: liveData.flowRate,
-              totalLiters: liveData.totalLiters,
-              wifiRssi: liveData.wifiRssi
-            }
-          ]);
-
-          if (liveData.tds > thresholds.tdsMax) {
-            triggerAlert('critical', 'High TDS Level Detected', `TDS level (${liveData.tds} ppm) exceeded threshold of ${thresholds.tdsMax} ppm.`, 'TDS_HIGH');
-          }
-          if (liveData.ph < thresholds.phMin || liveData.ph > thresholds.phMax) {
-            triggerAlert('warning', 'pH Out of Optimal Range', `pH level recorded at ${liveData.ph} (Optimal: ${thresholds.phMin} - ${thresholds.phMax}).`, 'PH_OUT');
-          }
+          processTelemetrySample(liveData, val.edgeAi || null);
         } else {
           setIsConnected(false);
         }
@@ -117,42 +174,56 @@ export default function App() {
     );
 
     return () => unsubscribe();
-  }, [connectionMode, thresholds]);
+  }, [connectionMode, processTelemetrySample]);
 
   // Simulation Fallback Engine
   useEffect(() => {
     if (!isSimulating || connectionMode === 'firebase') return;
 
     const interval = setInterval(() => {
-      setTelemetry(prev => {
-        const deltaFlow = Math.max(0, parseFloat((prev.flowRate + (Math.random() * 0.8 - 0.4)).toFixed(1)));
-        const newTotal = parseFloat((prev.totalLiters + (deltaFlow > 0 ? 0.05 : 0)).toFixed(2));
-        const newPh = parseFloat(Math.min(9.2, Math.max(5.8, prev.ph + (Math.random() * 0.06 - 0.03))).toFixed(2));
-        const newTds = Math.max(80, Math.min(320, prev.tds + Math.floor(Math.random() * 5 - 2)));
-        const isAlert = newPh < thresholds.phMin || newPh > thresholds.phMax || newTds > thresholds.tdsMax;
+      const prev = prevTelemetryRef.current || telemetry;
+      const deltaFlow = Math.max(0, parseFloat((prev.flowRate + (Math.random() * 0.8 - 0.4)).toFixed(1)));
+      const newTotal = parseFloat((prev.totalLiters + (deltaFlow > 0 ? 0.05 : 0)).toFixed(2));
+      const newPh = parseFloat(Math.min(9.2, Math.max(5.8, prev.ph + (Math.random() * 0.06 - 0.03))).toFixed(2));
+      const newTds = Math.max(80, Math.min(320, prev.tds + Math.floor(Math.random() * 5 - 2)));
+      const isAlert = newPh < thresholds.phMin || newPh > thresholds.phMax || newTds > thresholds.tdsMax;
 
-        return {
-          ...prev,
-          ph: newPh,
-          tds: newTds,
-          flowRate: deltaFlow,
-          totalLiters: newTotal,
-          alert: isAlert,
-          updatedAt: Date.now()
-        };
+      processTelemetrySample({
+        ...prev,
+        ph: newPh,
+        phVoltage: estimatePhVoltage(newPh),
+        tds: newTds,
+        tdsVoltage: estimateTdsVoltage(newTds),
+        flowRate: deltaFlow,
+        totalLiters: newTotal,
+        alert: isAlert,
+        updatedAt: Date.now()
       });
-      setIsConnected(true);
     }, 3000);
 
     return () => clearInterval(interval);
-  }, [isSimulating, connectionMode, thresholds]);
+  }, [isSimulating, connectionMode, thresholds, processTelemetrySample, telemetry]);
 
-  const triggerAlert = (type, title, message, code) => {
-    setAlerts(prev => {
-      if (prev.some(a => a.code === code && a.status === 'active')) return prev;
-      return [{ id: Date.now(), type, title, message, time: 'Just now', status: 'active', code }, ...prev];
+  const handleInjectScenario = useCallback((sample) => {
+    setConnectionMode('simulated');
+    setIsSimulating(false);
+    const prev = prevTelemetryRef.current || telemetry;
+    prevTelemetryRef.current = {
+      ...prev,
+      ph: Number((sample.ph - (sample.dPh || 0)).toFixed(2)),
+      tds: Math.max(0, Math.round(sample.tds - (sample.dTds || 0)))
+    };
+    processTelemetrySample({
+      ...prev,
+      ph: sample.ph,
+      phVoltage: sample.phVoltage,
+      tds: sample.tds,
+      tdsVoltage: sample.tdsVoltage,
+      flowRate: sample.flowRate,
+      alert: false,
+      updatedAt: Date.now()
     });
-  };
+  }, [processTelemetrySample, telemetry]);
 
   const wqi = useMemo(() => {
     let score = 100;
@@ -175,8 +246,8 @@ export default function App() {
   }, [telemetry.ph, telemetry.tds]);
 
   const exportCSV = () => {
-    const headers = ["Timestamp", "Date", "Time", "pH", "pH_Voltage", "TDS_ppm", "TDS_Voltage", "FlowRate_Lmin", "TotalLiters"];
-    const rows = history.map(h => [h.timestamp, h.dateStr, h.timeStr, h.ph, h.phVoltage, h.tds, h.tdsVoltage, h.flowRate, h.totalLiters]);
+    const headers = ["Timestamp", "Date", "Time", "pH", "pH_Voltage", "TDS_ppm", "TDS_Voltage", "FlowRate_Lmin", "TotalLiters", "EdgeAI_Class", "EdgeAI_ConfidencePct", "EdgeAI_RiskScore"];
+    const rows = history.map(h => [h.timestamp, h.dateStr, h.timeStr, h.ph, h.phVoltage, h.tds, h.tdsVoltage, h.flowRate, h.totalLiters, h.edgeClass ?? '', h.edgeConfidence ?? '', h.edgeRisk ?? '']);
     const csvContent = "data:text/csv;charset=utf-8," + [headers.join(","), ...rows.map(e => e.join(","))].join("\n");
     const encodedUri = encodeURI(csvContent);
     const link = document.createElement("a");
@@ -231,6 +302,7 @@ export default function App() {
           <nav className="p-3 space-y-1">
             {[
               { id: 'overview', label: 'Overview', icon: Gauge },
+              { id: 'edge-ai', label: 'Edge AI Classifier', icon: Brain },
               { id: 'analytics', label: 'Analytics & Graphs', icon: LineChart },
               { id: 'history', label: 'Data History Logs', icon: FileText },
               { id: 'alerts', label: 'Alerts & Diagnostics', icon: AlertTriangle, count: alerts.filter(a => a.status === 'active').length },
@@ -353,15 +425,22 @@ export default function App() {
             <div className="relative overflow-hidden rounded-2xl bg-gradient-to-r from-slate-900 via-[#111e38] to-slate-900 border border-slate-800 p-6 shadow-xl">
               <div className="flex flex-col md:flex-row items-start md:items-center justify-between gap-6 relative z-10">
                 <div>
-                  <div className="flex items-center space-x-3">
+                  <div className="flex flex-wrap items-center gap-2.5">
                     <span className={`px-3 py-1 rounded-full text-xs font-bold border ${wqi.color}`}>
                       WQI SCORE: {wqi.score} / 100
                     </span>
+                    <button
+                      onClick={() => setActiveTab('edge-ai')}
+                      className={`px-3 py-1 rounded-full text-xs font-bold border flex items-center gap-1.5 transition-all hover:opacity-90 ${(EDGE_CLASS_META[edgeAi.predictedClass] || EDGE_CLASS_META[0]).badgeClass}`}
+                    >
+                      <Brain className="w-3.5 h-3.5" />
+                      EDGE AI: {edgeAi.label.toUpperCase()} ({(edgeAi.confidence * 100).toFixed(0)}%)
+                    </button>
                     <span className="text-xs text-slate-400 font-mono">STATUS: {wqi.status}</span>
                   </div>
                   <h3 className="text-2xl font-bold mt-2 text-white">Water Purification Telemetry Center</h3>
                   <p className="text-xs text-slate-400 max-w-xl mt-1">
-                    Real-time IoT stream monitoring acidity (pH), total dissolved solids (TDS ppm), and hydrodynamic volumetric flow rates via Node ESP32 DevKit V1.
+                    Real-time IoT stream &amp; TinyML Edge AI potability classification monitoring acidity (pH), total dissolved solids (TDS ppm), and hydrodynamic volumetric flow rates via Node ESP32 DevKit V1.
                   </p>
                 </div>
 
@@ -492,21 +571,28 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Card 5: Purity Grade */}
-              <div className="bg-[#0e1628]/80 border border-slate-800/80 hover:border-cyan-500/30 transition-all rounded-2xl p-5 shadow-lg">
+              {/* Card 5: Edge AI Potability Grade */}
+              <div
+                onClick={() => setActiveTab('edge-ai')}
+                className="cursor-pointer bg-[#0e1628]/80 border border-slate-800/80 hover:border-cyan-500/40 transition-all rounded-2xl p-5 shadow-lg"
+              >
                 <div className="flex items-center justify-between">
-                  <span className="text-xs font-semibold text-slate-400 uppercase tracking-wider">Purity Grade</span>
+                  <span className="text-xs font-semibold text-slate-400 uppercase tracking-wider">Edge AI Potability</span>
                   <div className="p-2.5 rounded-xl bg-amber-500/10 text-amber-400 border border-amber-500/20">
-                    <ShieldCheck className="w-5 h-5" />
+                    <Brain className="w-5 h-5" />
                   </div>
                 </div>
                 <div className="mt-4">
-                  <h4 className={`text-xl font-bold ${wqi.color.split(' ')[0]}`}>{wqi.status}</h4>
-                  <p className="text-xs text-slate-400 mt-1">EPA water purity model</p>
+                  <h4 className={`text-xl font-bold ${(EDGE_CLASS_META[edgeAi.predictedClass] || EDGE_CLASS_META[0]).badgeClass.split(' ')[1]}`}>
+                    {edgeAi.label}
+                  </h4>
+                  <p className="text-xs text-slate-400 mt-1">
+                    Confidence {(edgeAi.confidence * 100).toFixed(1)}% &bull; Risk {edgeAi.riskScore}/100
+                  </p>
                 </div>
                 <div className="mt-4 pt-2 border-t border-slate-800/60 flex items-center justify-between text-xs text-slate-400">
-                  <span>Filter Status</span>
-                  <span className="font-mono text-emerald-400">{telemetry.alert ? 'ALERT' : 'NORMAL'}</span>
+                  <span>{edgeAi.source === 'esp32-on-device' ? 'ESP32 TinyML' : 'Browser Edge'}</span>
+                  <span className="font-mono text-cyan-400">{edgeAi.inferenceUs} µs &rarr;</span>
                 </div>
               </div>
 
@@ -580,7 +666,7 @@ export default function App() {
                       <Zap className="w-4 h-4 text-blue-400" />
                       Hydrodynamic Flow Profile
                     </h4>
-                    <p className="text-xs text-slate-400">Volumetric flow velocity rate (L/min)</p>
+                    <p className="text-xs text-slate-400">Volumetric flow velocity rate (mL/min)</p>
                   </div>
                 </div>
                 <div className="h-64 w-full">
@@ -605,6 +691,15 @@ export default function App() {
             </div>
 
           </div>
+        )}
+
+        {/* TAB: EDGE AI CLASSIFIER */}
+        {activeTab === 'edge-ai' && (
+          <EdgeAiPanel
+            edgeResult={edgeAi}
+            history={history}
+            onInjectScenario={handleInjectScenario}
+          />
         )}
 
         {/* TAB 2: ANALYTICS */}
@@ -770,6 +865,20 @@ export default function App() {
                 <span className="text-slate-400">Flow Sensor Interrupt</span>
                 <p className="text-blue-400 text-lg font-bold mt-1">GPIO 27 ({telemetry.flowRate} L/min)</p>
               </div>
+              <div className="p-4 bg-slate-900 border border-slate-800 rounded-xl">
+                <span className="text-slate-400">Solenoid Shutoff Relay</span>
+                <p className={`text-lg font-bold mt-1 ${edgeAi.valveShutoff ? 'text-red-400' : 'text-emerald-400'}`}>
+                  GPIO 26 ({edgeAi.valveShutoff ? 'SHUTOFF HIGH' : 'OPEN LOW'})
+                </p>
+              </div>
+              <div className="p-4 bg-slate-900 border border-slate-800 rounded-xl">
+                <span className="text-slate-400">Edge AI Runtime</span>
+                <p className="text-amber-400 text-lg font-bold mt-1">{edgeAi.inferenceUs} µs ({edgeAi.modelVersion})</p>
+              </div>
+              <div className="p-4 bg-slate-900 border border-slate-800 rounded-xl">
+                <span className="text-slate-400">Firmware Build</span>
+                <p className="text-slate-200 text-lg font-bold mt-1">{telemetry.firmwareVersion}</p>
+              </div>
             </div>
           </div>
         )}
@@ -807,6 +916,15 @@ export default function App() {
             <div className="bg-[#0e1628]/80 border border-slate-800/80 p-5 rounded-2xl text-xs space-y-3">
               <h4 className="font-bold text-cyan-400 text-sm">Target RTDB Firebase Node Path</h4>
               <p className="text-slate-300 font-mono bg-slate-900 p-3 rounded-xl border border-slate-800">devices/aquaguard</p>
+              <h4 className="font-bold text-purple-400 text-sm pt-2">ESP32 On-Device Edge AI Firmware</h4>
+              <p className="text-slate-300">
+                Flash <code className="text-cyan-300">esp32_firmware/aquaguard_edge_ai.ino</code> along with the generated TinyML header{' '}
+                <code className="text-cyan-300">esp32_firmware/aquaguard_edge_model.h</code>. The ESP32 classifies water potability locally in &lt;200 µs, triggers autonomous solenoid shutoff on <code className="text-cyan-300">GPIO 26</code> if contaminated, and publishes <code className="text-cyan-300">devices/aquaguard/edgeAi</code> to Firebase RTDB.
+              </p>
+              <h4 className="font-bold text-emerald-400 text-sm pt-2">Retraining &amp; Syncing Weights</h4>
+              <p className="text-slate-300 font-mono bg-slate-900 p-3 rounded-xl border border-slate-800">
+                python edge-ai/train_edge_model.py
+              </p>
             </div>
           </div>
         )}
