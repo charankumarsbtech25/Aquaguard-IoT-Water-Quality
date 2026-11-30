@@ -1,16 +1,16 @@
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
-import { 
-  Activity, Droplets, Gauge, AlertTriangle, ShieldCheck, Wifi, 
-  Settings, LineChart, FileText, Cpu, Download, Zap, 
+import {
+  Activity, Droplets, Gauge, AlertTriangle, ShieldCheck, Wifi,
+  Settings, LineChart, FileText, Cpu, Download, Zap,
   Volume2, VolumeX, Database, Key, HelpCircle, Sliders, CheckCircle2,
   XCircle, Filter, Search, ChevronRight, Moon, Sun, Play, Pause, Radio, RefreshCw, Brain
 } from 'lucide-react';
-import { 
-  ResponsiveContainer, LineChart as ReLineChart, Line, XAxis, YAxis, 
-  Tooltip, CartesianGrid, AreaChart, Area 
+import {
+  ResponsiveContainer, LineChart as ReLineChart, Line, XAxis, YAxis,
+  Tooltip, CartesianGrid, AreaChart, Area
 } from 'recharts';
 
-import { ref, onValue } from 'firebase/database';
+import { ref, onValue, query, limitToLast, remove } from 'firebase/database';
 import { db } from './firebase';
 import EdgeAiPanel from './components/EdgeAiPanel';
 import {
@@ -40,7 +40,7 @@ export default function App() {
 
   const [telemetry, setTelemetry] = useState({
     ph: 7.2,
-    phVoltage: 1.62,
+    phVoltage: 2.14,
     tds: 112,
     tdsVoltage: 0.28,
     flowRate: 0.0,
@@ -55,7 +55,7 @@ export default function App() {
   const [edgeAi, setEdgeAi] = useState(() =>
     runBrowserEdgeInference({
       ph: 7.2,
-      phVoltage: 1.62,
+      phVoltage: 2.14,
       tds: 112,
       tdsVoltage: 0.28,
       flowRate: 0.0,
@@ -66,12 +66,24 @@ export default function App() {
 
   const [thresholds, setThresholds] = useState(DEFAULT_THRESHOLDS);
   const [audioAlerts, setAudioAlerts] = useState(false);
-  const [history, setHistory] = useState([]);
+  const [firebaseHistory, setFirebaseHistory] = useState([]);
+  const [liveHistory, setLiveHistory] = useState([]);
   const [alerts, setAlerts] = useState([
     { id: 1, type: 'info', title: 'System Bootstrapped', message: 'ESP32 Device aquaguard initialized with Edge AI classifier (aquaguard-mlp-v1.0).', time: 'Just now', status: 'acknowledged', code: 'SYS_INIT' }
   ]);
 
   const [isSimulating, setIsSimulating] = useState(false);
+
+  const history = useMemo(() => {
+    if (connectionMode !== 'firebase') {
+      return liveHistory;
+    }
+    const lastPersistedTs = firebaseHistory.length > 0
+      ? firebaseHistory[firebaseHistory.length - 1].timestamp
+      : 0;
+    const recentLive = liveHistory.filter((item) => item.timestamp > lastPersistedTs);
+    return [...firebaseHistory, ...recentLive].slice(-200);
+  }, [connectionMode, firebaseHistory, liveHistory]);
 
   const triggerAlert = useCallback((type, title, message, code) => {
     setAlerts(prev => {
@@ -97,7 +109,7 @@ export default function App() {
     const timeStr = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
     const dateStr = now.toLocaleDateString();
 
-    setHistory((prevHistory) => [
+    setLiveHistory((prevHistory) => [
       ...prevHistory.slice(-199),
       {
         timestamp: now.getTime(),
@@ -146,7 +158,7 @@ export default function App() {
     const sensorRef = ref(db, 'devices/aquaguard');
 
     const unsubscribe = onValue(
-      sensorRef, 
+      sensorRef,
       (snapshot) => {
         if (snapshot.exists()) {
           const val = snapshot.val();
@@ -175,6 +187,64 @@ export default function App() {
 
     return () => unsubscribe();
   }, [connectionMode, processTelemetrySample]);
+
+  // Persistent Firebase History Listener (loads previous stored readings across refreshes)
+  useEffect(() => {
+    if (connectionMode !== 'firebase') return;
+
+    const historyQuery = query(ref(db, 'devices/aquaguard_history'), limitToLast(200));
+
+    const unsubscribe = onValue(
+      historyQuery,
+      (snapshot) => {
+        if (!snapshot.exists()) {
+          setFirebaseHistory([]);
+          return;
+        }
+        const raw = snapshot.val();
+        const entries = Object.values(raw)
+          .map((item) => {
+            const ts = Number(item.timestamp) || Date.now();
+            const d = new Date(ts);
+            return {
+              timestamp: ts,
+              timeStr: d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
+              dateStr: d.toLocaleDateString(),
+              ph: Number(item.ph) || 0,
+              phVoltage: Number(item.phVoltage) || 0,
+              tds: Number(item.tds) || 0,
+              tdsVoltage: Number(item.tdsVoltage) || 0,
+              flowRate: Number(item.flowRate) || 0,
+              totalLiters: Number(item.totalLiters ?? item.totalLitres ?? 0),
+              wifiRssi: Number(item.wifiRssi) || -62,
+              edgeClass: item.edgeClass || '',
+              edgeConfidence: Number(item.edgeConfidence) || 0,
+              edgeRisk: Number(item.edgeRisk) || 0
+            };
+          })
+          .sort((a, b) => a.timestamp - b.timestamp);
+
+        setFirebaseHistory(entries);
+      },
+      (error) => {
+        console.error("Firebase History Read Error:", error);
+      }
+    );
+
+    return () => unsubscribe();
+  }, [connectionMode]);
+
+  const handleClearFirebaseHistory = useCallback(async () => {
+    setLiveHistory([]);
+    if (connectionMode === 'firebase') {
+      try {
+        await remove(ref(db, 'devices/aquaguard_history'));
+        setFirebaseHistory([]);
+      } catch (err) {
+        console.error("Failed to clear Firebase history:", err);
+      }
+    }
+  }, [connectionMode]);
 
   // Simulation Fallback Engine
   useEffect(() => {
@@ -252,7 +322,7 @@ export default function App() {
     const encodedUri = encodeURI(csvContent);
     const link = document.createElement("a");
     link.setAttribute("href", encodedUri);
-    link.setAttribute("download", `aquaguard_telemetry_${new Date().toISOString().slice(0,10)}.csv`);
+    link.setAttribute("download", `aquaguard_telemetry_${new Date().toISOString().slice(0, 10)}.csv`);
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
@@ -260,7 +330,7 @@ export default function App() {
 
   return (
     <div className={`min-h-screen ${theme === 'dark' ? 'bg-[#0a0f1d] text-slate-100' : 'bg-slate-50 text-slate-800'} font-sans flex flex-col md:flex-row transition-colors duration-300`}>
-      
+
       {/* SIDEBAR NAVIGATION */}
       <aside className={`w-full md:w-64 ${theme === 'dark' ? 'bg-[#0e1628]/90 border-slate-800/80' : 'bg-white border-slate-200'} border-r flex flex-col justify-between shrink-0`}>
         <div>
@@ -316,11 +386,10 @@ export default function App() {
                 <button
                   key={item.id}
                   onClick={() => setActiveTab(item.id)}
-                  className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl text-sm font-medium transition-all ${
-                    isActive 
-                      ? 'bg-gradient-to-r from-cyan-500/20 to-emerald-500/10 text-cyan-400 border border-cyan-500/30 shadow-md shadow-cyan-950/20' 
+                  className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl text-sm font-medium transition-all ${isActive
+                      ? 'bg-gradient-to-r from-cyan-500/20 to-emerald-500/10 text-cyan-400 border border-cyan-500/30 shadow-md shadow-cyan-950/20'
                       : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/40'
-                  }`}
+                    }`}
                 >
                   <div className="flex items-center space-x-3">
                     <Icon className={`w-4 h-4 ${isActive ? 'text-cyan-400' : 'text-slate-400'}`} />
@@ -341,7 +410,7 @@ export default function App() {
           <div className="bg-slate-900/60 rounded-xl p-3 border border-slate-800/60 text-xs space-y-2">
             <div className="flex justify-between items-center text-slate-400">
               <span>Data Source</span>
-              <button 
+              <button
                 onClick={() => {
                   const nextMode = connectionMode === 'simulated' ? 'firebase' : 'simulated';
                   setConnectionMode(nextMode);
@@ -355,7 +424,7 @@ export default function App() {
             {connectionMode === 'simulated' && (
               <div className="flex items-center justify-between pt-1">
                 <span className="text-[11px] text-slate-400">Hardware Simulator</span>
-                <button 
+                <button
                   onClick={() => setIsSimulating(!isSimulating)}
                   className={`p-1 rounded ${isSimulating ? 'bg-emerald-500/20 text-emerald-400' : 'bg-slate-800 text-slate-400'}`}
                 >
@@ -390,11 +459,10 @@ export default function App() {
           <div className="flex items-center space-x-3">
             <button
               onClick={() => setAudioAlerts(!audioAlerts)}
-              className={`p-2 rounded-xl border text-xs font-medium flex items-center space-x-2 transition-all ${
-                audioAlerts 
-                  ? 'bg-amber-500/10 border-amber-500/30 text-amber-400' 
+              className={`p-2 rounded-xl border text-xs font-medium flex items-center space-x-2 transition-all ${audioAlerts
+                  ? 'bg-amber-500/10 border-amber-500/30 text-amber-400'
                   : 'bg-slate-800/40 border-slate-700/50 text-slate-400 hover:text-slate-200'
-              }`}
+                }`}
             >
               {audioAlerts ? <Volume2 className="w-4 h-4" /> : <VolumeX className="w-4 h-4" />}
               <span className="hidden sm:inline">{audioAlerts ? 'Audio On' : 'Audio Muted'}</span>
@@ -420,7 +488,7 @@ export default function App() {
         {/* TAB 1: OVERVIEW DASHBOARD */}
         {activeTab === 'overview' && (
           <div className="p-6 space-y-6">
-            
+
             {/* Header Banner */}
             <div className="relative overflow-hidden rounded-2xl bg-gradient-to-r from-slate-900 via-[#111e38] to-slate-900 border border-slate-800 p-6 shadow-xl">
               <div className="flex flex-col md:flex-row items-start md:items-center justify-between gap-6 relative z-10">
@@ -458,7 +526,7 @@ export default function App() {
 
             {/* 6 Metric Cards Grid */}
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
-              
+
               {/* Card 1: pH */}
               <div className="bg-[#0e1628]/80 border border-slate-800/80 hover:border-cyan-500/30 transition-all rounded-2xl p-5 shadow-lg">
                 <div className="flex items-center justify-between">
@@ -472,11 +540,10 @@ export default function App() {
                     <span className="text-3xl font-black tracking-tight text-white font-mono">{telemetry.ph.toFixed(2)}</span>
                     <span className="text-xs text-slate-400 ml-2 font-mono">pH</span>
                   </div>
-                  <span className={`text-xs font-semibold px-2.5 py-0.5 rounded-full border ${
-                    telemetry.ph >= thresholds.phMin && telemetry.ph <= thresholds.phMax 
-                      ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20' 
+                  <span className={`text-xs font-semibold px-2.5 py-0.5 rounded-full border ${telemetry.ph >= thresholds.phMin && telemetry.ph <= thresholds.phMax
+                      ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20'
                       : 'bg-red-500/10 text-red-400 border-red-500/20'
-                  }`}>
+                    }`}>
                     {telemetry.ph >= thresholds.phMin && telemetry.ph <= thresholds.phMax ? 'OPTIMAL' : 'OUT OF RANGE'}
                   </span>
                 </div>
@@ -499,11 +566,10 @@ export default function App() {
                     <span className="text-3xl font-black tracking-tight text-white font-mono">{Math.round(telemetry.tds)}</span>
                     <span className="text-xs text-slate-400 ml-2 font-mono">PPM</span>
                   </div>
-                  <span className={`text-xs font-semibold px-2.5 py-0.5 rounded-full border ${
-                    telemetry.tds <= thresholds.tdsMax 
-                      ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20' 
+                  <span className={`text-xs font-semibold px-2.5 py-0.5 rounded-full border ${telemetry.tds <= thresholds.tdsMax
+                      ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20'
                       : 'bg-amber-500/10 text-amber-400 border-amber-500/20'
-                  }`}>
+                    }`}>
                     {telemetry.tds <= thresholds.tdsMax ? 'SAFE PURITY' : 'HIGH SOLIDS'}
                   </span>
                 </div>
@@ -526,11 +592,10 @@ export default function App() {
                     <span className="text-3xl font-black tracking-tight text-white font-mono">{telemetry.flowRate.toFixed(1)}</span>
                     <span className="text-xs text-slate-400 ml-2 font-mono">L / min</span>
                   </div>
-                  <span className={`text-xs font-semibold px-2.5 py-0.5 rounded-full border ${
-                    telemetry.flowRate > 0 
-                      ? 'bg-blue-500/10 text-blue-400 border-blue-500/20 animate-pulse' 
+                  <span className={`text-xs font-semibold px-2.5 py-0.5 rounded-full border ${telemetry.flowRate > 0
+                      ? 'bg-blue-500/10 text-blue-400 border-blue-500/20 animate-pulse'
                       : 'bg-slate-800 text-slate-400 border-slate-700'
-                  }`}>
+                    }`}>
                     {telemetry.flowRate > 0 ? 'ACTIVE FLOW' : 'IDLE / NO FLOW'}
                   </span>
                 </div>
@@ -559,8 +624,8 @@ export default function App() {
                 </div>
                 <div className="mt-4 space-y-1">
                   <div className="w-full h-1.5 bg-slate-800 rounded-full overflow-hidden">
-                    <div 
-                      className="h-full bg-gradient-to-r from-cyan-500 to-emerald-400" 
+                    <div
+                      className="h-full bg-gradient-to-r from-cyan-500 to-emerald-400"
                       style={{ width: `${Math.min(100, (telemetry.totalLiters / thresholds.dailyLimit) * 100)}%` }}
                     ></div>
                   </div>
@@ -621,7 +686,7 @@ export default function App() {
 
             {/* Live Telemetry Charts Section */}
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 mt-6">
-              
+
               {/* Realtime pH & TDS Trend */}
               <div className="bg-[#0e1628]/80 border border-slate-800/80 rounded-2xl p-5 shadow-lg">
                 <div className="flex items-center justify-between mb-4">
@@ -638,12 +703,12 @@ export default function App() {
                     <AreaChart data={history.slice(-20)}>
                       <defs>
                         <linearGradient id="colorPh" x1="0" y1="0" x2="0" y2="1">
-                          <stop offset="5%" stopColor="#a855f7" stopOpacity={0.4}/>
-                          <stop offset="95%" stopColor="#a855f7" stopOpacity={0}/>
+                          <stop offset="5%" stopColor="#a855f7" stopOpacity={0.4} />
+                          <stop offset="95%" stopColor="#a855f7" stopOpacity={0} />
                         </linearGradient>
                         <linearGradient id="colorTds" x1="0" y1="0" x2="0" y2="1">
-                          <stop offset="5%" stopColor="#06b6d4" stopOpacity={0.4}/>
-                          <stop offset="95%" stopColor="#06b6d4" stopOpacity={0}/>
+                          <stop offset="5%" stopColor="#06b6d4" stopOpacity={0.4} />
+                          <stop offset="95%" stopColor="#06b6d4" stopOpacity={0} />
                         </linearGradient>
                       </defs>
                       <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
@@ -674,8 +739,8 @@ export default function App() {
                     <AreaChart data={history.slice(-20)}>
                       <defs>
                         <linearGradient id="colorFlow" x1="0" y1="0" x2="0" y2="1">
-                          <stop offset="5%" stopColor="#3b82f6" stopOpacity={0.4}/>
-                          <stop offset="95%" stopColor="#3b82f6" stopOpacity={0}/>
+                          <stop offset="5%" stopColor="#3b82f6" stopOpacity={0.4} />
+                          <stop offset="95%" stopColor="#3b82f6" stopOpacity={0} />
                         </linearGradient>
                       </defs>
                       <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
@@ -785,17 +850,29 @@ export default function App() {
         {/* TAB 3: DATA HISTORY LOGS */}
         {activeTab === 'history' && (
           <div className="p-6 space-y-6">
-            <div className="flex justify-between items-center bg-[#0e1628]/80 border border-slate-800/80 p-5 rounded-2xl">
+            <div className="flex flex-wrap justify-between items-center gap-4 bg-[#0e1628]/80 border border-slate-800/80 p-5 rounded-2xl">
               <div>
                 <h3 className="text-lg font-bold text-white">Historical Telemetry Database</h3>
-                <p className="text-xs text-slate-400">Recorded sensor entries from <span className="font-mono text-cyan-400">devices/aquaguard</span>.</p>
+                <p className="text-xs text-slate-400">
+                  {connectionMode === 'firebase'
+                    ? `Persisted in Firebase RTDB (devices/aquaguard_history) • ${firebaseHistory.length} saved records`
+                    : `Simulation session buffer • ${history.length} records`}
+                </p>
               </div>
-              <button onClick={exportCSV} className="px-4 py-2 bg-cyan-600 text-white rounded-xl text-xs font-semibold flex items-center gap-2">
-                <Download className="w-4 h-4" /> Download CSV
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={handleClearFirebaseHistory}
+                  className="px-3.5 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 rounded-xl text-xs font-semibold"
+                >
+                  Clear History
+                </button>
+                <button onClick={exportCSV} className="px-4 py-2 bg-cyan-600 hover:bg-cyan-500 text-white rounded-xl text-xs font-semibold flex items-center gap-2">
+                  <Download className="w-4 h-4" /> Download CSV
+                </button>
+              </div>
             </div>
 
-            <div className="bg-[#0e1628]/80 border border-slate-800/80 rounded-2xl overflow-hidden">
+            <div className="bg-[#0e1628]/80 border border-slate-800/80 rounded-2xl overflow-x-auto">
               <table className="w-full text-left text-xs text-slate-300">
                 <thead className="bg-slate-900 text-slate-400 font-mono text-[10px] border-b border-slate-800">
                   <tr>
@@ -804,6 +881,7 @@ export default function App() {
                     <th className="p-4">TDS (PPM)</th>
                     <th className="p-4">Flow Rate</th>
                     <th className="p-4">Total Volume</th>
+                    <th className="p-4">Edge AI Verdict</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-800 font-mono">
@@ -814,6 +892,7 @@ export default function App() {
                       <td className="p-4 text-cyan-400">{row.tds} ppm</td>
                       <td className="p-4 text-blue-400">{row.flowRate} L/min</td>
                       <td className="p-4 text-emerald-400">{row.totalLiters} L</td>
+                      <td className="p-4 text-amber-300">{row.edgeClass || '—'}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -902,11 +981,11 @@ export default function App() {
             <div className="bg-[#0e1628]/80 border border-slate-800/80 p-5 rounded-2xl space-y-4 max-w-lg text-xs">
               <div>
                 <label className="text-slate-300 font-semibold block mb-1">Max TDS Limit ({thresholds.tdsMax} PPM)</label>
-                <input 
-                  type="range" min="100" max="500" step="10" 
-                  value={thresholds.tdsMax} 
+                <input
+                  type="range" min="100" max="500" step="10"
+                  value={thresholds.tdsMax}
                   onChange={(e) => setThresholds({ ...thresholds, tdsMax: Number(e.target.value) })}
-                  className="w-full accent-cyan-500" 
+                  className="w-full accent-cyan-500"
                 />
               </div>
             </div>

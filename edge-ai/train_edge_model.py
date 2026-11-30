@@ -36,8 +36,8 @@ MODEL_VERSION = "aquaguard-mlp-v1.0"
 
 
 def expected_ph_voltage(ph: float) -> float:
-    """Approximate 3.3V-scaled pH ADC curve centered at 1.65V (pH 7.0)."""
-    return max(0.0, min(3.3, 1.65 + (7.0 - ph) * 0.16))
+    """Calibrated 3.3V-scaled pH ADC curve centered at 2.18V (pH 7.0, slope -5.70 pH/V)."""
+    return max(0.0, min(3.3, 2.18 + (7.0 - ph) / 5.70))
 
 
 def expected_tds_voltage(tds: float) -> float:
@@ -385,17 +385,17 @@ static const char* AQUAGUARD_CLASS_LABELS[AQUAGUARD_NUM_CLASSES] = {{
   "Sensor Fault"
 }};
 
-{format_c_array_1d("FEATURE_MEAN", means)}
-{format_c_array_1d("FEATURE_STD", stds)}
+{format_c_array_1d("AQUAGUARD_FEATURE_MEAN", means)}
+{format_c_array_1d("AQUAGUARD_FEATURE_STD", stds)}
 
-{format_c_array_2d("W1", model.weights[0])}
-{format_c_array_1d("B1", model.biases[0])}
+{format_c_array_2d("AQUAGUARD_W1", model.weights[0])}
+{format_c_array_1d("AQUAGUARD_B1", model.biases[0])}
 
-{format_c_array_2d("W2", model.weights[1])}
-{format_c_array_1d("B2", model.biases[1])}
+{format_c_array_2d("AQUAGUARD_W2", model.weights[1])}
+{format_c_array_1d("AQUAGUARD_B2", model.biases[1])}
 
-{format_c_array_2d("W3", model.weights[2])}
-{format_c_array_1d("B3", model.biases[2])}
+{format_c_array_2d("AQUAGUARD_W3", model.weights[2])}
+{format_c_array_1d("AQUAGUARD_B3", model.biases[2])}
 
 struct AquaguardEdgeResult {{
   int predictedClass;
@@ -417,23 +417,23 @@ inline AquaguardEdgeResult aquaguardEdgePredict(
   float raw[AQUAGUARD_NUM_FEATURES] = {{ ph, phVoltage, tds, tdsVoltage, flowRate, dPh, dTds }};
   float x[AQUAGUARD_NUM_FEATURES];
   for (int i = 0; i < AQUAGUARD_NUM_FEATURES; i++) {{
-    x[i] = (raw[i] - FEATURE_MEAN[i]) / FEATURE_STD[i];
+    x[i] = (raw[i] - AQUAGUARD_FEATURE_MEAN[i]) / AQUAGUARD_FEATURE_STD[i];
   }}
 
   float h1[AQUAGUARD_H1_SIZE];
   for (int i = 0; i < AQUAGUARD_H1_SIZE; i++) {{
-    float sum = B1[i];
+    float sum = AQUAGUARD_B1[i];
     for (int j = 0; j < AQUAGUARD_NUM_FEATURES; j++) {{
-      sum += W1[i][j] * x[j];
+      sum += AQUAGUARD_W1[i][j] * x[j];
     }}
     h1[i] = (sum > 0.0f) ? sum : 0.0f;
   }}
 
   float h2[AQUAGUARD_H2_SIZE];
   for (int i = 0; i < AQUAGUARD_H2_SIZE; i++) {{
-    float sum = B2[i];
+    float sum = AQUAGUARD_B2[i];
     for (int j = 0; j < AQUAGUARD_H1_SIZE; j++) {{
-      sum += W2[i][j] * h1[j];
+      sum += AQUAGUARD_W2[i][j] * h1[j];
     }}
     h2[i] = (sum > 0.0f) ? sum : 0.0f;
   }}
@@ -441,9 +441,9 @@ inline AquaguardEdgeResult aquaguardEdgePredict(
   float logits[AQUAGUARD_NUM_CLASSES];
   float maxLogit = -1e9f;
   for (int i = 0; i < AQUAGUARD_NUM_CLASSES; i++) {{
-    float sum = B3[i];
+    float sum = AQUAGUARD_B3[i];
     for (int j = 0; j < AQUAGUARD_H2_SIZE; j++) {{
-      sum += W3[i][j] * h2[j];
+      sum += AQUAGUARD_W3[i][j] * h2[j];
     }}
     logits[i] = sum;
     if (sum > maxLogit) maxLogit = sum;
@@ -542,15 +542,18 @@ def main() -> None:
     test_acc, cm = evaluate(model, X_test, y_test)
 
     cpp_path = repo_root / "esp32_firmware" / "aquaguard_edge_model.h"
+    sketch_cpp_path = repo_root / "esp32_firmware" / "aquaguard_edge_ai" / "aquaguard_edge_model.h"
     json_path = repo_root / "aquaguard-dashboard" / "src" / "edgeAi" / "modelWeights.json"
 
     export_cpp_header(cpp_path, means, stds, model, test_acc)
+    export_cpp_header(sketch_cpp_path, means, stds, model, test_acc)
     export_json_weights(json_path, means, stds, model, train_acc, test_acc, cm)
 
     print(f"Trained {MODEL_VERSION} | Final loss: {losses[-1]:.5f}")
     print(f"Train Acc: {train_acc * 100:.2f}% | Test Acc: {test_acc * 100:.2f}%")
     print("Confusion Matrix:", cm)
     print(f"Wrote C++ header: {cpp_path}")
+    print(f"Wrote Sketch header: {sketch_cpp_path}")
     print(f"Wrote JS weights: {json_path}")
 
 

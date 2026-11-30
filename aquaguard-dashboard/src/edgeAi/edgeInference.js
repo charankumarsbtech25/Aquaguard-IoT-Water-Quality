@@ -40,25 +40,25 @@ export const EDGE_SCENARIOS = [
     id: 'safe',
     name: 'Safe Tap Water',
     description: 'Balanced pH 7.2 and low TDS 112 ppm',
-    sample: { ph: 7.2, phVoltage: 1.62, tds: 112, tdsVoltage: 0.28, flowRate: 4.5, dPh: 0.02, dTds: 2 }
+    sample: { ph: 7.2, phVoltage: 2.14, tds: 112, tdsVoltage: 0.28, flowRate: 4.5, dPh: 0.02, dTds: 2 }
   },
   {
     id: 'marginal',
     name: 'Filter Aging / Marginal',
     description: 'Slightly acidic pH 6.25 and elevated TDS 225 ppm',
-    sample: { ph: 6.25, phVoltage: 1.77, tds: 225, tdsVoltage: 0.54, flowRate: 3.8, dPh: -0.25, dTds: 24 }
+    sample: { ph: 6.25, phVoltage: 2.31, tds: 225, tdsVoltage: 0.54, flowRate: 3.8, dPh: -0.25, dTds: 24 }
   },
   {
     id: 'contaminated',
     name: 'Acidic + High TDS Spill',
     description: 'Severe pH drop (4.9) & TDS surge (460 ppm)',
-    sample: { ph: 4.9, phVoltage: 1.99, tds: 460, tdsVoltage: 1.08, flowRate: 5.1, dPh: -1.3, dTds: 140 }
+    sample: { ph: 4.9, phVoltage: 2.55, tds: 460, tdsVoltage: 1.08, flowRate: 5.1, dPh: -1.3, dTds: 140 }
   },
   {
     id: 'alkaline',
     name: 'Alkaline Chemical Breach',
     description: 'Caustic pH spike (10.1) & 390 ppm solids',
-    sample: { ph: 10.1, phVoltage: 1.15, tds: 390, tdsVoltage: 0.92, flowRate: 4.0, dPh: 1.4, dTds: 110 }
+    sample: { ph: 10.1, phVoltage: 1.64, tds: 390, tdsVoltage: 0.92, flowRate: 4.0, dPh: 1.4, dTds: 110 }
   },
   {
     id: 'fault',
@@ -69,7 +69,7 @@ export const EDGE_SCENARIOS = [
 ];
 
 export function estimatePhVoltage(ph) {
-  return Number(Math.max(0, Math.min(3.3, 1.65 + (7.0 - ph) * 0.16)).toFixed(3));
+  return Number(Math.max(0, Math.min(3.3, 2.18 + (7.0 - ph) / 5.70)).toFixed(3));
 }
 
 export function estimateTdsVoltage(tds) {

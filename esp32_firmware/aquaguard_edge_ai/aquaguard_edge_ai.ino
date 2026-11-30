@@ -17,6 +17,7 @@
 #include <HTTPClient.h>
 #include <Wire.h>
 #include <LiquidCrystal_I2C.h>
+#include <esp_timer.h>
 
 #include "aquaguard_edge_model.h"
 
@@ -25,7 +26,8 @@
 #define WIFI_PASSWORD   "123456789"
 #define DATABASE_URL    "https://iot-project-95a7a-default-rtdb.firebaseio.com"
 #define DEVICE_PATH     "/devices/aquaguard.json"
-// Optional: if your RTDB rules require auth, append ?auth=YOUR_DATABASE_SECRET to DEVICE_PATH
+#define HISTORY_PATH    "/devices/aquaguard_history.json"
+// Optional: if your RTDB rules require auth, append ?auth=YOUR_DATABASE_SECRET to paths
 // ----------------------------------------------------
 
 // Hardware Pins (aligned with Aquaguard Dashboard Diagnostics)
@@ -42,21 +44,25 @@ constexpr int STATUS_LED_PIN  = 2;   // ESP32 built-in LED
 // Change 0x27 to 0x3F if your I2C LCD backpack uses address 0x3F
 LiquidCrystal_I2C lcd(0x27, 16, 2);
 
-// Calibration Constants (adjust for your probe buffer calibration)
+// Calibration Constants (calibrated from measured probe voltage ~2.18V at neutral tap water)
 constexpr float ADC_VREF       = 3.3f;
 constexpr float ADC_MAX        = 4095.0f;
-constexpr float PH_NEUTRAL_V   = 1.65f;  // Voltage at pH 7.0 on 3.3V divider
-constexpr float PH_SLOPE       = -6.25f; // pH units per Volt delta
+constexpr float PH_NEUTRAL_V   = 2.18f;  // Voltage at pH 7.0
+constexpr float PH_SLOPE       = -5.70f; // pH units per Volt delta
 constexpr float WATER_TEMP_C   = 25.0f;
 constexpr float YFS201_FACTOR  = 7.5f;   // Hz = 7.5 * FlowRate (L/min)
 
-constexpr unsigned long SAMPLE_INTERVAL_MS = 2000;
-constexpr unsigned long WIFI_RETRY_MS      = 15000;
+constexpr unsigned long SAMPLE_INTERVAL_MS  = 2000;
+constexpr unsigned long HISTORY_INTERVAL_MS = 10000; // Persist history snapshot every 10s
+constexpr unsigned long WIFI_RETRY_MS       = 15000;
 
 volatile uint32_t flowPulseCount = 0;
+volatile int64_t lastFlowPulseUs = 0;
 unsigned long lastSampleMs = 0;
+unsigned long lastHistoryMs = 0;
 unsigned long lastWifiAttemptMs = 0;
 bool wasWifiConnected = false;
+int lastHistoryClass = -1;
 
 float totalLiters = 0.0f;
 float prevPh = 7.0f;
@@ -64,7 +70,11 @@ float prevTds = 100.0f;
 bool hasPrevSample = false;
 
 void IRAM_ATTR onFlowPulse() {
-  flowPulseCount++;
+  int64_t nowUs = esp_timer_get_time();
+  if (nowUs - lastFlowPulseUs >= 2500) { // Reject EMI/bounce above 400 Hz (YF-S201 max ~225 Hz)
+    flowPulseCount++;
+    lastFlowPulseUs = nowUs;
+  }
 }
 
 float readAveragedVoltage(int pin, int samples = 16) {
@@ -77,7 +87,10 @@ float readAveragedVoltage(int pin, int samples = 16) {
 }
 
 float voltageToPh(float voltage) {
-  return 7.0f + (voltage - PH_NEUTRAL_V) * PH_SLOPE;
+  float ph = 7.0f + (voltage - PH_NEUTRAL_V) * PH_SLOPE;
+  if (ph < 0.0f) return 0.0f;
+  if (ph > 14.0f) return 14.0f;
+  return ph;
 }
 
 float voltageToTds(float voltage, float tempC) {
@@ -89,12 +102,12 @@ float voltageToTds(float voltage, float tempC) {
   return (tds < 0.0f) ? 0.0f : tds;
 }
 
-bool pushTelemetryToFirebase(const char* jsonPayload) {
+bool sendFirebaseJson(const char* path, const char* method, const char* jsonPayload) {
   WiFiClientSecure client;
   client.setInsecure(); // Skip root CA bundle for RTDB TLS
 
   HTTPClient http;
-  String url = String(DATABASE_URL) + String(DEVICE_PATH);
+  String url = String(DATABASE_URL) + String(path);
   if (!http.begin(client, url)) {
     Serial.println("[Firebase] HTTP begin failed");
     return false;
@@ -102,13 +115,13 @@ bool pushTelemetryToFirebase(const char* jsonPayload) {
 
   http.addHeader("Content-Type", "application/json");
   http.setTimeout(4000);
-  int httpCode = http.PUT(jsonPayload);
+  int httpCode = (strcmp(method, "POST") == 0) ? http.POST(jsonPayload) : http.PUT(jsonPayload);
   if (httpCode > 0 && httpCode < 300) {
     http.end();
     return true;
   }
 
-  Serial.printf("[Firebase] Write error HTTP %d: %s\n", httpCode, http.errorToString(httpCode).c_str());
+  Serial.printf("[Firebase] %s %s error HTTP %d: %s\n", method, path, httpCode, http.errorToString(httpCode).c_str());
   http.end();
   return false;
 }
@@ -314,7 +327,33 @@ void loop() {
       edge.probabilities[2],
       edge.probabilities[3]
     );
-    pushTelemetryToFirebase(jsonPayload);
+    sendFirebaseJson(DEVICE_PATH, "PUT", jsonPayload);
+
+    // Store persistent historical log every 10s or immediately when Edge AI class changes
+    if ((now - lastHistoryMs >= HISTORY_INTERVAL_MS) || (edge.predictedClass != lastHistoryClass)) {
+      char histPayload[384];
+      snprintf(
+        histPayload,
+        sizeof(histPayload),
+        "{\"timestamp\":{\".sv\":\"timestamp\"},\"ph\":%.2f,\"phVoltage\":%.3f,"
+        "\"tds\":%.0f,\"tdsVoltage\":%.3f,\"flowRate\":%.2f,\"totalLiters\":%.2f,"
+        "\"wifiRssi\":%d,\"edgeClass\":\"%s\",\"edgeConfidence\":%.1f,\"edgeRisk\":%.1f}",
+        ph,
+        phVoltage,
+        tds,
+        tdsVoltage,
+        flowRate,
+        totalLiters,
+        rssi,
+        edge.label,
+        edge.confidence * 100.0f,
+        edge.riskScore
+      );
+      if (sendFirebaseJson(HISTORY_PATH, "POST", histPayload)) {
+        lastHistoryMs = now;
+        lastHistoryClass = edge.predictedClass;
+      }
+    }
   }
 }
 
